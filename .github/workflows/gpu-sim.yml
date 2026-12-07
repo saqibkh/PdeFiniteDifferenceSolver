@@ -67,6 +67,7 @@ jobs:
                 -DLA_USE_MKL=OFF \
                 -DLA_USE_OPENBLAS=ON \
                 -DWARNINGS_TREAT_WARNINGS_AS_ERROR=OFF \
+                -DOPTIMIZATIONS_USE_NATIVE_ARCHITECTURE=OFF \
                 -DPDE_USE_CUDA=ON \
                 -DPDE_USE_IMVIS=OFF \
                 -DPDE_BUILD_APPS=OFF
@@ -81,9 +82,10 @@ jobs:
 
       - name: Repeat
         run: |
+          grep -m1 'model name' /proc/cpuinfo; grep -m1 -o 'avx512f' /proc/cpuinfo || echo no-avx512
           exe=$(find build -type f -name CudaParityTests -perm -u+x | head -n1)
           pass=0; fail=0
-          for n in $(seq 1 15); do
+          for n in $(seq 1 5); do
             if timeout 600 vgpu run "$exe" > r$n.out 2> r$n.err; then pass=$((pass+1)); else fail=$((fail+1)); grep -E 'Expected|actual|FAILED  \] Cuda' r$n.out | cut -c1-300; fi
           done
           echo "pass=$pass fail=$fail"
