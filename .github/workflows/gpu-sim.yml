@@ -8,6 +8,8 @@ name: CUDA parity tests (simulated H100)
 # replace it.
 
 on:
+  push:
+    branches: [verify-gpu-sim]
   workflow_dispatch:
   pull_request:
     paths:
