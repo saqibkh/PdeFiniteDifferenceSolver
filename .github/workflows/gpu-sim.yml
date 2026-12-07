@@ -1,0 +1,99 @@
+name: CUDA parity tests (simulated H100)
+
+# Optional, non-required check. The hosted runners have no GPU, so this builds
+# the CUDA backend with PDE_USE_CUDA=ON and runs the CudaParityTests gtests
+# (host vs device results) on a simulated NVIDIA H100
+# (https://github.com/pantheongpu/pantheonsim). It is a functional simulator
+# with no timing model, so it complements real-GPU testing and does not
+# replace it.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "PdeSolver/**"
+      - "test/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  cuda-sim:
+    name: CUDA 12.6 parity tests, simulated H100
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up the simulated GPU and CUDA toolkit
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: "12.6"
+          library-path: 'false'
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++-13 libopenblas-dev liblapacke-dev
+
+      # The simulator runs PTX only (90-virtual) and needs a shared CUDA
+      # runtime. The viewer app and ImVis are switched off, so no OpenGL or
+      # display is needed, OpenBLAS replaces MKL as the CPU backend, and the
+      # host code is not built with -march=native.
+      - name: Configure project
+        run: |
+          cmake -B build -S . -GNinja \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_CXX_COMPILER=g++-13 \
+                -DCMAKE_CUDA_HOST_COMPILER=g++-13 \
+                -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.6/bin/nvcc \
+                -DCUDAToolkit_ROOT=/usr/local/cuda-12.6 \
+                -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared \
+                -DLANGUAGES_USE_CUDA=ON \
+                -DLANGUAGES_CUDA_ARCHITECTURE=90-virtual \
+                -DCMAKE_CUDA_ARCHITECTURES=90-virtual \
+                -DLA_USE_MKL=OFF \
+                -DLA_USE_OPENBLAS=ON \
+                -DWARNINGS_TREAT_WARNINGS_AS_ERROR=OFF \
+                -DOPTIMIZATIONS_USE_NATIVE_ARCHITECTURE=OFF \
+                -DPDE_USE_CUDA=ON \
+                -DPDE_USE_IMVIS=OFF \
+                -DPDE_BUILD_APPS=OFF
+
+      # The C++ test sources include cuda_runtime.h but do not get the toolkit
+      # include directory from the project, so it is added through CPATH.
+      - name: Build CUDA parity tests
+        env:
+          CPATH: /usr/local/cuda-12.6/include
+        run: |
+          cmake --build build -j3 --target CudaParityTests
+
+      - name: Run CUDA parity tests
+        run: |
+          set -o pipefail
+          exe=$(find build -type f -name CudaParityTests -perm -u+x | head -n1)
+          test -n "$exe"
+          timeout 3000 vgpu run --counters "$exe" > test.out 2> test.err || { cat test.out test.err; exit 1; }
+          cat test.out
+          cat test.err
+          if grep -E 'VirtualGPU error|no CUDA-capable device|FAILED|SKIPPED' test.out test.err; then exit 1; fi
+          grep -Fq '[  PASSED  ] 3 tests.' test.out
+          # Proof that the solver kernels really ran on the simulated device.
+          grep -Fq 'virtual GPU platform initialized: 1 x nvidia/h100' test.err
+          for k in Diffusion1DKernel Diffusion2DKernel Diffusion3DKernel Advection1DKernel Weno1DKernel Eno1DKernel ThomasAlgorithm; do
+            if ! grep -E "^\[vgpu\]\[counters\] _Z.*${k}" test.err > /dev/null; then
+              echo "::error::no launch of ${k} on the simulated device"
+              exit 1
+            fi
+          done
